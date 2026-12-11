@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PLAYMAKER">
+<meta name="application-name" content="PLAYMAKER FOOTBALL">
+<meta name="theme-color" content="#080d16">
+<meta name="format-detection" content="telephone=no">
+<link id="app-favicon" rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'%3E%3Crect width='128' height='128' rx='28' fill='%230b111c'/%3E%3Crect x='6' y='6' width='116' height='116' rx='24' fill='none' stroke='%23f59e0b' stroke-width='5'/%3E%3Cellipse cx='64' cy='64' rx='44' ry='26' transform='rotate(-28 64 64)' fill='%2392400e' stroke='%23fef3c7' stroke-width='4'/%3E%3Cline x1='46' y1='74' x2='82' y2='54' stroke='%23fff' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
+<link id="app-touch-icon" rel="apple-touch-icon" sizes="180x180" href="">
+<link id="app-manifest" rel="manifest" href="">
+<title>PLAYMAKER FOOTBALL SIM — Pro Visual Edition</title>
+<link rel="stylesheet" href="style.css?v=42">
+</head>
+<body>
+
+<header id="topbar">
+  <div class="score-row">
+    <div class="team-box has-ball" id="sb-user-box">
+      <div class="sb-logo" id="sb-user-logo"></div>
+      <div>
+        <div class="team-abbr" id="sb-user-abbr">USR</div>
+        <div style="font-size:0.74rem;color:#94a3b8;">YOU</div>
+      </div>
+      <div class="team-score" id="sb-user-score">0</div>
+    </div>
+
+    <div class="clock-box">
+      <div class="clock-main" id="sb-clock">Q1 03:00</div>
+      <div class="clock-sub" id="sb-down">1st & 10 • 自陣25</div>
+    </div>
+
+    <div class="team-box" id="sb-opp-box">
+      <div class="sb-logo" id="sb-opp-logo"></div>
+      <div>
+        <div class="team-abbr" id="sb-opp-abbr">CPU</div>
+        <div style="font-size:0.74rem;color:#94a3b8;">CPU</div>
+      </div>
+      <div class="team-score" id="sb-opp-score">0</div>
+    </div>
+  </div>
+  <div class="meta-row">
+    <span id="sb-stadium" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Stadium</span>
+    <div style="display:flex;align-items:center;gap:4px;flex-shrink:0;">
+      <span class="att-pill" id="sb-attendance" title="本日の観客動員数">👥 62,400人</span>
+      <span class="weather-pill" id="sb-weather">☀️ 快晴 / 風2m/s</span>
+      <button class="mute-btn muted" id="mute-btn" title="サウンドON/OFF">🔇 音OFF</button>
+      <button class="pwa-btn" id="pwa-install-btn" title="スマホのホーム画面に追加">📲 アプリ</button>
+    </div>
+  </div>
+</header>
+
+<div id="mode-strip" class="mode-clubhouse">
+  <span id="mode-strip-text">🏠 シーズン【クラブハウス】— 試合前準備</span>
+  <button class="mode-jump-btn" id="mode-jump-btn">🏠 拠点へ</button>
+</div>
+<div id="momentum-strip">
+  <div class="mom-wrap" id="mom-user-ui">YOU ⚖️0</div>
+  <div id="mom-tod-badge"><span class="day-badge">☀️ DAY GAME</span></div>
+  <div class="mom-wrap" id="mom-opp-ui">CPU ⚖️0</div>
+</div>
+
+<main id="main-content">
+
+  <!-- ========== TAB 1: 試合画面 ========== -->
+  <section id="tab-game" class="tab-view active">
+    <div id="field-stage">
+      <canvas id="gameCanvas"></canvas>
+      <div id="wind-hud"><span id="wind-arrow">↑</span><span id="wind-hud-txt">北風 2m/s (追い風)</span></div>
+      <div class="stage-top-right-btns">
+        <button id="expand-field-btn" title="上下パネルを枠外へ格納してフィールドを最大表示（上下スワイプでも切替可）">⛶ 画面拡大</button>
+        <button id="cam-btn" title="カメラ視点切替">🎥 斜め後ろ上方</button>
+      </div>
+      <div id="compact-field-hud">
+        <span id="cf-score-txt">USR 0 - 0 CPU | Q1 08:00 | 1st &amp; 10</span>
+        <div style="display:flex;gap:4px;">
+          <button class="btn btn-gold btn-sm" id="cf-snap-btn" style="padding:3px 9px;font-size:0.80rem;">🏈 SNAP</button>
+          <button class="btn btn-sm" id="cf-restore-btn" style="padding:3px 8px;font-size:0.78rem;">↙ 通常戻す</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="ticker-bar" title="タップで拡大実況＆プレー履歴モーダルを開く">
+      <div class="ticker-head-row">
+        <span class="live-cast-pill">🎙️ LIVE 実況</span>
+        <span id="ticker-main">作戦を選んで「SNAP!」を押してください</span>
+        <span class="ticker-log-hint">📋 履歴</span>
+      </div>
+      <div id="ticker-sub">3段階プレイコール(攻守各150種) / 上下スワイプでフィールド拡大</div>
+    </div>
+
+    <div id="live-stats-strip" title="タップで詳細試合スタッツを開閉">
+      <span id="live-stats-summary" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📊 試合スタッツ: YOU 0YD (パス0/ラン0) vs CPU 0YD</span>
+      <span id="live-stats-toggle-lbl" style="color:var(--gold);white-space:nowrap;flex-shrink:0;">▼ 詳細</span>
+    </div>
+    <div id="live-stats-drawer"></div>
+
+    <div id="game-controls">
+      <div class="step-row" id="game-step1-row"></div>
+      <div class="step-row" id="game-step2-row"></div>
+      <div class="play-scroll" id="game-play-list"></div>
+      <div class="action-row">
+        <button class="btn btn-gold" id="snap-btn">🏈 SNAP!</button>
+        <button class="btn special-btn" id="punt-btn">パント</button>
+        <button class="btn special-btn" id="fg-btn">FG</button>
+        <button class="btn special-btn" id="trick4-btn" style="background:#7e22ce;" title="フェイクパント / フェイクFG">🎭フェイク</button>
+        <button class="to-btn" id="to-btn" title="タイムアウト取得">⏱️TO(3)</button>
+        <button class="sub-btn" id="sub-btn" title="疲労・交代・起用設定">👥交代</button>
+        <button class="skip-game-btn" id="skip-rest-btn" title="残り時間をCPU同士で高速シミュレートして試合終了">⏭️残スキップ</button>
+        <button class="speed-btn" id="speed-btn" title="再生速度切替">🐢 0.4x</button>
+        <button class="auto-toggle" id="auto-btn">🤖 オート</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========== TAB 2: 拠点（シーズン=クラブハウス / シーズンオフ=フロントオフィス） ========== -->
+  <section id="tab-hub" class="tab-view">
+    <div class="scroll-view" id="hub-content"></div>
+  </section>
+
+  <!-- ========== TAB 3: 作戦（作戦作成 / ゲームプラン統合） ========== -->
+  <section id="tab-tactics" class="tab-view">
+    <div class="sub-tabs" id="tactics-sub-tabs">
+      <div class="sub-tab active" data-tacsub="design">✏️ 作戦作成</div>
+      <div class="sub-tab" data-tacsub="plan">📋 ゲームプラン</div>
+    </div>
+    <div id="tac-view-design" style="display:flex;flex-direction:column;flex:1;min-height:0;overflow:hidden;">
+      <div id="design-canvas-wrap">
+        <canvas id="designCanvas"></canvas>
+      </div>
+      <div class="design-panel">
+        <div class="row-flex" style="justify-content:space-between;">
+          <span style="font-size:0.90rem;font-weight:800;color:var(--gold);" id="design-status">選手をタップしてルートを作成</span>
+          <button class="btn btn-sm" id="design-clear-route">ルート消去</button>
+        </div>
+
+        <div class="row-flex">
+          <span class="small-hint">プリセット:</span>
+          <button class="btn btn-sm" data-preset="fly">直線(Fly)</button>
+          <button class="btn btn-sm" data-preset="slant">スラント</button>
+          <button class="btn btn-sm" data-preset="post">ポスト</button>
+          <button class="btn btn-sm" data-preset="out">アウト</button>
+          <button class="btn btn-sm" data-preset="corner">コーナー</button>
+          <button class="btn btn-sm" data-preset="dive">中央ラン</button>
+        </div>
+
+        <div class="row-flex">
+          <select id="design-type" class="input-dark">
+            <option value="pass">パスプレイ</option>
+            <option value="run">ランプレイ</option>
+          </select>
+          <select id="design-primary" class="input-dark">
+            <option value="WR1">第1: WR1</option>
+            <option value="WR2">第1: WR2</option>
+            <option value="WR3">第1: WR3</option>
+            <option value="TE">第1: TE</option>
+            <option value="RB">第1: RB</option>
+          </select>
+          <select id="design-secondary" class="input-dark">
+            <option value="WR2">第2: WR2</option>
+            <option value="WR1">第2: WR1</option>
+            <option value="WR3">第2: WR3</option>
+            <option value="TE">第2: TE</option>
+            <option value="RB">第2: RB</option>
+          </select>
+        </div>
+
+        <div class="row-flex">
+          <input type="text" id="design-name" class="input-dark" style="flex:1;" placeholder="自作作戦名 (例: クイック・ボム)">
+          <button class="btn btn-green btn-sm" id="design-save">保存</button>
+        </div>
+
+        <div class="row-flex" id="saved-plays-chips"></div>
+      </div>
+    </div>
+    <div id="tac-view-plan" class="scroll-view" style="display:none;">
+      <div class="section-card">
+        <div class="section-title">
+          <span>📋 状況別プレイコール確率（カテゴリ別）</span>
+          <button class="btn btn-blue btn-sm" id="plan-save-btn">保存</button>
+        </div>
+        <p class="small-hint" style="margin-bottom:8px;">
+          攻撃150種＋自作作戦から、AI監督が状況ごとにどのカテゴリを選ぶか確率を設定します。「🤖 オート」をオンにすると自動で試合が進行します。
+        </p>
+        <div style="overflow-x:auto;">
+          <table class="plan-table" id="gameplan-table"></table>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-title"><span>🛡️ ディフェンス自動コール傾向（守備150種から自動選択）</span></div>
+        <div class="row-flex">
+          <label class="small-hint">基本方針:</label>
+          <select id="def-plan-style" class="input-dark" style="flex:1;">
+            <option value="balanced">バランス型（状況に応じ150種から最適選択）</option>
+            <option value="blitz">攻撃的（ブリッツ系を多用）</option>
+            <option value="coverage">パス警戒（ゾーン・マン系を重視）</option>
+            <option value="runstop">ラン徹底阻止（フロント強化系を多用）</option>
+            <option value="prevent">ビッグプレイ防止（プリベント・ディープ重視）</option>
+          </select>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========== TAB 4: プレイブック（作戦解説・適性・実績） ========== -->
+  <section id="tab-playbook" class="tab-view">
+    <div class="sub-tabs" id="pb-sub-tabs">
+      <div class="sub-tab active" data-pbsub="off">🏈 攻撃</div>
+      <div class="sub-tab" data-pbsub="def">🛡️ 守備</div>
+      <div class="sub-tab" data-pbsub="guide">📐 相性</div>
+      <div class="sub-tab" data-pbsub="manual">📚 総合ガイド</div>
+    </div>
+    <div class="scroll-view" id="playbook-sub-content"></div>
+  </section>
+
+  <!-- ========== TAB 5: リーグ・編集・トレード・JSON ========== -->
+  <section id="tab-league" class="tab-view">
+    <div class="sub-tabs" id="league-sub-tabs">
+      <div class="sub-tab active" data-sub="season">📅 シーズン</div>
+      <div class="sub-tab" data-sub="depth">📐 陣形図</div>
+      <div class="sub-tab" data-sub="teamstats">📊 チーム統計</div>
+      <div class="sub-tab" data-sub="teams">🌍 36球団</div>
+      <div class="sub-tab" data-sub="editor">🃏 カード編集</div>
+      <div class="sub-tab" data-sub="data">💾 JSON</div>
+    </div>
+    <div class="scroll-view" id="league-sub-content"></div>
+  </section>
+
+</main>
+
+<nav id="bottom-nav">
+  <button class="nav-btn active" data-tab="game"><span class="ico">🏈</span><span>試合</span></button>
+  <button class="nav-btn" data-tab="hub" id="nav-hub-btn"><span class="ico" id="nav-hub-ico">🏠</span><span id="nav-hub-lbl">拠点</span></button>
+  <button class="nav-btn" data-tab="tactics"><span class="ico">✏️</span><span>作戦</span></button>
+  <button class="nav-btn" data-tab="playbook"><span class="ico">📖</span><span>戦術/解説</span></button>
+  <button class="nav-btn" data-tab="league"><span class="ico">🏆</span><span>リーグ</span></button>
+</nav>
+
+<div id="modal-overlay">
+  <div class="modal-box" id="modal-body"></div>
+</div>
+
+<div id="fx-overlay">
+  <div class="fx-card" id="fx-card"></div>
+</div>
+
+<div id="pregame-overlay">
+  <div class="pg-box" id="pregame-body"></div>
+</div>
+
+<div id="wizard-overlay"></div>
+
+<div id="event-overlay">
+  <div class="event-shell" id="event-shell-body"></div>
+</div>
+
+
+<script src="js/01_data.js?v=42"></script>
+<script src="js/02_playbook.js?v=42"></script>
+<script src="js/03_assets.js?v=42"></script>
+<script src="js/04_state.js?v=42"></script>
+<script src="js/05_match.js?v=42"></script>
+<script src="js/06_ui.js?v=42"></script>
+</body>
+</html>
