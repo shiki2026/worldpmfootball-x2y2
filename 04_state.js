@@ -1,0 +1,1089 @@
+'use strict';
+
+// =========================================================================
+// 4. セーブデータ管理（互換補完付き）
+// =========================================================================
+function normalizePlayer(p, idx = 1) {
+  if (!p.stats) {
+    const base = p.ovr || 75;
+    p.stats = generateStatsForPos(p.pos || 'WR', base, idx * 31);
+  }
+  if (!p.specials) p.specials = generateSpecialsForTier(p.ovr || 75, idx * 47);
+  if (!p.age) p.age = 25;
+  if (!p.draft) p.draft = generateDraftString(p.ovr || 75, idx * 43);
+  if (!p.heightCm || !p.weightKg) {
+    const b = generateBodyProfile(p.pos || 'WR', idx * 17);
+    p.heightCm = p.heightCm || b.heightCm;
+    p.weightKg = p.weightKg || b.weightKg;
+  }
+  if (!p.hometown) p.hometown = HOMETOWNS[idx % HOMETOWNS.length];
+  if (!p.growthCurve) p.growthCurve = GROWTH_CURVES[idx % GROWTH_CURVES.length].id;
+  if (!p.personality) p.personality = PERSONALITIES[idx % PERSONALITIES.length].id;
+  if (typeof p.injuredWeeks !== 'number') { p.injuredWeeks = 0; p.injuryStatus = 'healthy'; }
+  if (!p.injuryStatus) p.injuryStatus = p.injuredWeeks > 0 ? 'out' : 'healthy';
+  if (p.injuredWeeks <= 0) { p.injuredWeeks = 0; p.injuryStatus = 'healthy'; }
+  if (!p.appearance) p.appearance = { skin:'medium', hairStyle:'short', hairColor:'black', beard:'none', build:'standard' };
+  if (!p.weatherRes) p.weatherRes = generateWeatherRes('mild', idx * 29 + 7, false);
+  p.ovr = calcOvr(p.pos, p.stats);
+  p.grade = calcGrade(p.ovr, p.specials);
+  if (typeof p.salary !== 'number' || p.salary <= 0) p.salary = calcPlayerSalary(p);
+  if (typeof p.contractYears !== 'number') p.contractYears = 1 + (idx % 4);
+  if (!p.country || !p.flag || !p.region) {
+    const orig = pickPlayerOrigin(idx * 37 + (p.num || 1));
+    p.country = orig.country; p.flag = orig.flag; p.region = orig.region;
+  }
+  return p;
+}
+
+
+// 2段階怪我システム: 'healthy'(健康) / 'questionable'(軽傷・強行出場可/能力-14%/再発リスク) / 'out'(重症・原則欠場)
+function isPlayerOut(p) {
+  return !!(p && p.injuredWeeks > 0 && p.injuryStatus === 'out');
+}
+function isPlayerQuestionable(p) {
+  return !!(p && p.injuredWeeks > 0 && p.injuryStatus === 'questionable');
+}
+function getPlayerInjuryStatMul(p) {
+  if (!p || !(p.injuredWeeks > 0)) return 1.0;
+  return p.injuryStatus === 'questionable' ? 0.86 : 0.70;
+}
+function getPlayerEffectiveOvr(p) {
+  if (!p) return 70;
+  return Math.round((p.ovr || 70) * getPlayerInjuryStatMul(p));
+}
+
+function createDefaultSeasonData() {
+  return {
+    year: 2026,
+    phase: 'setup', // 'setup' | 'regular' | 'playoffs' | 'finished' | 'draft'
+    totalWeeks: 17,
+    currentWeek: 1,
+    schedule: [],
+    standings: {},
+    playerStats: {},
+    careerPlayerStats: {},
+    teamCareerStats: {},
+    playoffs: null,
+    titlesCount: {},
+    history: [],
+    draftState: null,
+    lastPrizeReport: null,
+    teamMetrics: {}
+  };
+}
+
+let appState = loadState();
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const p = JSON.parse(raw);
+      if (p && Array.isArray(p.teams) && p.teams.length === 36) {
+        const legacyEmblems = new Set(['shield','circle','star','diamond','hexagon']);
+        p.teams.forEach((t, ti) => {
+          if (!t.emblem || legacyEmblems.has(t.emblem)) {
+            const seedMatch = TEAM_SEEDS.find(s => s[4] === t.id) || TEAM_SEEDS[ti];
+            if (seedMatch) t.emblem = seedMatch[7];
+          }
+          if (!t.cohesion) t.cohesion = { gamesTogether: 0, seasonsTogether: 0 };
+          if (!t.stadiumSpec) t.stadiumSpec = getStadiumSpec(t);
+          if (t.coach && !t.coach.trait) t.coach.trait = HC_TRAITS[ti % HC_TRAITS.length].id;
+          ensureTeamColorsAndFinance(t, ti);
+          t.roster.forEach((pl, pi) => normalizePlayer(pl, ti * 53 + pi));
+        });
+        if (!Array.isArray(p.customPlays)) p.customPlays = [];
+        if (!p.gamePlan) p.gamePlan = createDefaultGamePlan();
+        if (!p.season) p.season = 'winter';
+        if (!p.playStats || typeof p.playStats !== 'object') p.playStats = { offense: {}, defense: {} };
+        if (!p.playStats.offense) p.playStats.offense = {};
+        if (!p.playStats.defense) p.playStats.defense = {};
+        if (!p.seasonData) p.seasonData = createDefaultSeasonData();
+        if (!p.seasonData.careerPlayerStats) p.seasonData.careerPlayerStats = {};
+        if (!p.seasonData.teamCareerStats) p.seasonData.teamCareerStats = {};
+        if (typeof p.soundMuted !== 'boolean') p.soundMuted = true;
+        if (typeof p.bgmMuted !== 'boolean') p.bgmMuted = true;
+        if (typeof p.onboardingDone !== 'boolean') p.onboardingDone = true;
+        if (typeof p.autoFacilityInvest !== 'boolean') p.autoFacilityInvest = false;
+        if (!p.draftStrategy) p.draftStrategy = 'balanced';
+        if (typeof p.specialistAuto !== 'boolean') p.specialistAuto = true;
+        if (typeof p.userFatigueThreshold !== 'number') p.userFatigueThreshold = null;
+        if (!p.gameMode) p.gameMode = (p.seasonData && p.seasonData.phase === 'draft') ? 'offseason' : 'season';
+        if (!p.seasonScene) p.seasonScene = 'clubhouse';
+        if (!p.weeklyTraining) p.weeklyTraining = { offIds: [], defIds: [] };
+        if (!Array.isArray(p.offseasonFA)) p.offseasonFA = [];
+        if (typeof p.ocDelegate !== 'boolean') p.ocDelegate = false;
+        if (typeof p.dcDelegate !== 'boolean') p.dcDelegate = false;
+        if (!Array.isArray(p.coordinatorMarket) || p.coordinatorMarket.length === 0) p.coordinatorMarket = generateCoordinatorMarket(2026);
+        return p;
+      }
+    }
+  } catch (e) {}
+
+  return {
+    teams: generateInitialTeams(),
+    userTeamId: 'SFM',
+    oppTeamId: 'KCM',
+    season: 'winter',
+    customPlays: [],
+    gamePlan: createDefaultGamePlan(),
+    defPlanStyle: 'balanced',
+    playStats: { offense: {}, defense: {} },
+    seasonData: createDefaultSeasonData(),
+    soundMuted: true,
+    bgmMuted: true,
+    onboardingDone: false,
+    autoFacilityInvest: false,
+    draftStrategy: 'balanced',
+    specialistAuto: true,
+    userFatigueThreshold: null,
+    gameMode: 'season',
+    seasonScene: 'clubhouse',
+    weeklyTraining: { offIds: [], defIds: [] },
+    offseasonFA: [],
+    ocDelegate: false,
+    dcDelegate: false,
+    coordinatorMarket: generateCoordinatorMarket(2026)
+  };
+}
+
+function saveState() {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appState)); } catch (e) {}
+}
+
+function getAllOffensePlays() { return getTeamOffensePlays(getTeam(appState.userTeamId)); }
+function getTeam(id) { return appState.teams.find(t => t.id === id) || appState.teams[0]; }
+
+function generateCoordinatorMarket(year = 2026) {
+  const list = [];
+  const regions = [['USA','🇺🇸','NA'],['UK','🇬🇧','EU'],['Japan','🇯🇵','AS'],['Brazil','🇧🇷','SA'],['Nigeria','🇳🇬','AF'],['Germany','🇩🇪','EU'],['Canada','🇨🇦','NA'],['Australia','🇦🇺','AS']];
+  for (let i = 0; i < 16; i++) {
+    const role = i < 8 ? 'OC' : 'DC';
+    const [ctry, flg, reg] = regions[i % regions.length];
+    const tier = 72 + ((i * 5) % 21); // 72..92
+    const c = generateCoordinator(role, year * 1301 + i * 97 + 11, reg, ctry, tier);
+    c.flag = flg;
+    c.region = reg;
+    list.push(c);
+  }
+  return list.sort((a, b) => b.iq - a.iq);
+}
+
+function getTeamOffensePlays(team) {
+  const t = team || getTeam(appState.userTeamId);
+  ensureTeamCoordinators(t);
+  const ocArch = getOcArchetypeObj(t.oc && t.oc.archetype);
+  const sigs = (ocArch.sigPlays || []).map(sp => ({
+    ...sp,
+    id: `${sp.id}_${t.id}`,
+    routes: JSON.parse(JSON.stringify(sp.routes || {}))
+  }));
+  return [...sigs, ...DEFAULT_OFFENSE_PLAYS, ...appState.customPlays];
+}
+
+function getTeamDefensePlays(team) {
+  const t = team || getTeam(appState.userTeamId);
+  ensureTeamCoordinators(t);
+  const dcArch = getDcArchetypeObj(t.dc && t.dc.archetype);
+  const sigs = (dcArch.sigPlays || []).map(sp => ({
+    ...sp,
+    id: `${sp.id}_${t.id}`
+  }));
+  return [...sigs, ...DEFENSE_PLAYBOOK];
+}
+
+function autoAssignWeeklyTrainingByCoordinators(team) {
+  const t = team || getTeam(appState.userTeamId);
+  ensureTeamCoordinators(t);
+  const offAll = getTeamOffensePlays(t);
+  const defAll = getTeamDefensePlays(t);
+  const ocIq = (t.oc && t.oc.iq) || 78;
+  const dcIq = (t.dc && t.dc.iq) || 78;
+  const ocArch = getOcArchetypeObj(t.oc && t.oc.archetype);
+  const dcArch = getDcArchetypeObj(t.dc && t.dc.archetype);
+
+  const scoreOff = (p) => {
+    const fit = (typeof getPlayRequirementsAndFit === 'function') ? getPlayRequirementsAndFit(p, true, t).fitPct : 72;
+    const sigBonus = p.isCoachSig ? 14 : 0;
+    const styleBonus = (ocArch.offStyle === 'pass_heavy' && p.type === 'pass') || (ocArch.offStyle === 'run_heavy' && p.type === 'run') ? 8 : 0;
+    const noise = (Math.random() - 0.5) * Math.max(2, (100 - ocIq) * 0.6);
+    return fit + sigBonus + styleBonus + noise;
+  };
+  const scoreDef = (d) => {
+    const fit = (typeof getPlayRequirementsAndFit === 'function') ? getPlayRequirementsAndFit(d, false, t).fitPct : 72;
+    const sigBonus = d.isCoachSig ? 14 : 0;
+    const styleBonus = (dcArch.defStyle === d.concept) ? 8 : 0;
+    const noise = (Math.random() - 0.5) * Math.max(2, (100 - dcIq) * 0.6);
+    return fit + sigBonus + styleBonus + noise;
+  };
+
+  appState.weeklyTraining = {
+    offIds: [...offAll].sort((a, b) => scoreOff(b) - scoreOff(a)).slice(0, 3).map(p => p.id),
+    defIds: [...defAll].sort((a, b) => scoreDef(b) - scoreDef(a)).slice(0, 3).map(d => d.id)
+  };
+}
+
+
+// 出場可能な選手を実効OVR順で取得（軽傷Questionableは能力低下しつつ出場可、重症Outは原則回避）
+function getPosPlayer(team, pos, index = 0) {
+  const matchPos = (p) => {
+    if (pos === 'DB') return p.pos === 'CB' || p.pos === 'S' || p.pos === 'DB';
+    return p.pos === pos;
+  };
+  const available = team.roster.filter(p => matchPos(p) && !isPlayerOut(p)).sort((a, b) => getPlayerEffectiveOvr(b) - getPlayerEffectiveOvr(a));
+  if (available[index]) return available[index];
+  if (available[0]) return available[0];
+  const all = team.roster.filter(matchPos).sort((a, b) => getPlayerEffectiveOvr(b) - getPlayerEffectiveOvr(a));
+  return all[index] || all[0] || normalizePlayer({ pos, num:1, name:pos, ovr:72 }, 1);
+}
+
+const ST_ROLE_DEFS = [
+  { key:'K',  badge:'K',  label:'プレースキッカー',   desc:'FG・PAT・キックオフ飛距離＆精度 (PWR/THA重視)', hintPos:['K','P'] },
+  { key:'P',  badge:'P',  label:'パンター',           desc:'パント飛距離・滞空時間・インサイド20精度 (PWR/THA重視)', hintPos:['P','K'] },
+  { key:'LS', badge:'LS', label:'ロングスナッパー',   desc:'スナップ安定・ブロック・ファンブル防止 (THA/BLK/IQ重視)', hintPos:['LS','OL','TE'] },
+  { key:'KR', badge:'KR', label:'キックリターナー',   desc:'キックオフリターン爆発力・ブレイクタックル (SPD/AGI/ACC重視)', hintPos:['WR','RB','CB'] },
+  { key:'PR', badge:'PR', label:'パントリターナー',   desc:'パント捕球安定・敏捷リターン (CTH/AGI/SPD重視)', hintPos:['WR','CB','RB','S'] }
+];
+
+function scoreForStRole(p, roleKey) {
+  const st = p.stats || {};
+  const fPen = getPlayerFatigue(p.id) * 0.12;
+  if (roleKey === 'K')  return (p.pos === 'K' ? 28 : 0) + (st.pwr || 70) * 0.45 + (st.tha || 70) * 0.45 + (st.iq || 70) * 0.10 - fPen;
+  if (roleKey === 'P')  return (p.pos === 'P' ? 28 : 0) + (st.pwr || 70) * 0.48 + (st.tha || 70) * 0.40 + (st.iq || 70) * 0.12 - fPen;
+  if (roleKey === 'LS') return (p.pos === 'LS' ? 30 : 0) + (st.tha || 70) * 0.38 + (st.blk || 70) * 0.34 + (st.iq || 70) * 0.28 - fPen;
+  if (roleKey === 'KR') return (['WR','RB','CB'].includes(p.pos) ? 10 : 0) + (st.spd || 70) * 0.38 + (st.agi || 70) * 0.32 + (st.acc || 70) * 0.30 - fPen;
+  if (roleKey === 'PR') return (['WR','CB','RB','S'].includes(p.pos) ? 10 : 0) + (st.cth || 70) * 0.36 + (st.agi || 70) * 0.34 + (st.spd || 70) * 0.30 - fPen;
+  return p.ovr - fPen;
+}
+
+function ensureTeamSpecialists(team) {
+  if (!team || !Array.isArray(team.roster) || team.roster.length === 0) return {};
+  if (!team.specialists || typeof team.specialists !== 'object') team.specialists = {};
+  ST_ROLE_DEFS.forEach(rd => {
+    const curId = team.specialists[rd.key];
+    const exists = curId && team.roster.some(p => p.id === curId && !isPlayerOut(p));
+    if (!exists) {
+      const cands = team.roster.filter(p => !isPlayerOut(p)).sort((a, b) => scoreForStRole(b, rd.key) - scoreForStRole(a, rd.key));
+      const pick = cands[0] || team.roster[0];
+      if (pick) team.specialists[rd.key] = pick.id;
+    }
+  });
+  return team.specialists;
+}
+
+function getSpecialistPlayer(team, roleKey) {
+  ensureTeamSpecialists(team);
+  const id = team.specialists && team.specialists[roleKey];
+  const found = id && team.roster.find(p => p.id === id && !isPlayerOut(p));
+  if (found) return found;
+  const cands = team.roster.filter(p => !isPlayerOut(p)).sort((a, b) => scoreForStRole(b, roleKey) - scoreForStRole(a, roleKey));
+  return cands[0] || getPosPlayer(team, roleKey === 'P' ? 'P' : (roleKey === 'LS' ? 'LS' : (roleKey === 'K' ? 'K' : 'WR')), 0);
+}
+
+function renderSpecialTeamsAssignmentHTML(team) {
+  ensureTeamSpecialists(team);
+  return ST_ROLE_DEFS.map(rd => {
+    const curP = getSpecialistPlayer(team, rd.key);
+    const sortedPool = [...team.roster]
+      .filter(p => !isPlayerOut(p))
+      .sort((a, b) => scoreForStRole(b, rd.key) - scoreForStRole(a, rd.key))
+      .slice(0, 14);
+    if (curP && !sortedPool.some(x => x.id === curP.id)) sortedPool.unshift(curP);
+
+    const opts = sortedPool.map(p => {
+      const st = p.stats || {};
+      const keySpec = (rd.key === 'K' || rd.key === 'P') ? `PWR ${valToRank(st.pwr)}/THA ${valToRank(st.tha)}`
+                    : (rd.key === 'LS' ? `THA ${valToRank(st.tha)}/BLK ${valToRank(st.blk)}`
+                    : `SPD ${valToRank(st.spd)}/AGI ${valToRank(st.agi)}/CTH ${valToRank(st.cth)}`);
+      const fat = Math.round(getPlayerFatigue(p.id));
+      return `<option value="${p.id}" ${curP && curP.id === p.id ? 'selected' : ''}>[${p.pos}] #${p.num} ${p.name} (OVR ${valToRank(p.ovr)} | ${keySpec}${fat>0?` | 疲${fat}%`:''})</option>`;
+    }).join('');
+
+    return `<div class="st-role-row">
+      <div style="min-width:118px;">
+        <div style="display:flex;align-items:center;gap:4px;">
+          <span class="st-role-badge">${rd.badge}</span>
+          <b style="font-size:0.83rem;color:#fff;">${rd.label}</b>
+        </div>
+        <div class="small-hint" style="font-size:0.72rem;margin-top:2px;">${rd.desc}</div>
+      </div>
+      <select class="input-dark" data-st-role="${rd.key}" style="flex:1;min-width:0;font-size:0.80rem;padding:4px 6px;">${opts}</select>
+    </div>`;
+  }).join('');
+}
+
+function bindSpecialTeamsAssignmentEvents(container, team, onChanged) {
+  container.querySelectorAll('[data-st-role]').forEach(sel => {
+    sel.onchange = (e) => {
+      ensureTeamSpecialists(team);
+      team.specialists[sel.dataset.stRole] = e.target.value;
+      saveState();
+      if (typeof onChanged === 'function') onChanged();
+    };
+  });
+}
+
+// 9人制チームのスターター（攻撃9名＋守備9名＋K/P = 20名）を取得
+function getTeamStarters(team) {
+  const picks = [
+    ['QB',1], ['RB',1], ['WR',3], ['TE',1], ['OL',3],
+    ['DL',3], ['LB',2], ['CB',2], ['S',2], ['K',1], ['P',1]
+  ];
+  const out = [];
+  const used = new Set();
+  picks.forEach(([pos, cnt]) => {
+    const pool = team.roster.filter(p => p.pos === pos && !isPlayerOut(p)).sort((a,b) => getPlayerEffectiveOvr(b) - getPlayerEffectiveOvr(a));
+    const fb = team.roster.filter(p => p.pos === pos).sort((a,b) => getPlayerEffectiveOvr(b) - getPlayerEffectiveOvr(a));
+    const srcList = pool.length >= cnt ? pool : fb;
+    for (let i = 0; i < cnt && srcList[i]; i++) {
+      if (!used.has(srcList[i].id)) { used.add(srcList[i].id); out.push(srcList[i]); }
+    }
+  });
+  return out;
+}
+
+function getTeamOverall(team) {
+  const starters = getTeamStarters(team);
+  if (starters.length === 0) return 75;
+  const avg = starters.reduce((a, p) => a + p.ovr, 0) / starters.length;
+  const coh = team.cohesion || { gamesTogether:0, seasonsTogether:0 };
+  const cohBonus = Math.min(4, Math.floor(coh.gamesTogether / 12) + coh.seasonsTogether);
+  return Math.min(99, Math.round(avg + cohBonus * 0.5));
+}
+
+// 性格キャラクター相性 ＆ HC特性12種相性 ＆ チーム能力13項目を算出
+function calcTeamRatings(team) {
+  const starters = getTeamStarters(team);
+  const startersSet = new Set(starters.map(p => p.id));
+  const backups = team.roster.filter(p => !startersSet.has(p.id));
+  const avgOf = (list, fn) => list.length ? list.reduce((a, p) => a + fn(p), 0) / list.length : 70;
+  const byPos = (ps) => starters.filter(p => ps.includes(p.pos));
+
+  const coh = team.cohesion || { gamesTogether: 0, seasonsTogether: 0 };
+  const continuityBonus = Math.min(12, coh.gamesTogether * 0.35 + coh.seasonsTogether * 2.4);
+
+  // 選手同士の性格相性スコア（-10〜+12）
+  let affScore = 0, pairs = 0;
+  const core = starters.slice(0, 14);
+  for (let i = 0; i < core.length; i++) {
+    const pi = getPersonalityObj(core[i].personality);
+    for (let j = i + 1; j < core.length; j++) {
+      const pjId = core[j].personality;
+      if (pi.good.includes(pjId)) affScore += 1.0;
+      else if (pi.bad.includes(pjId)) affScore -= 1.2;
+      pairs++;
+    }
+  }
+  const affinityMod = pairs > 0 ? Math.max(-10, Math.min(12, (affScore / pairs) * 28)) : 0;
+
+  // 施設レベル取得（クラブハウス・練習場・リカバリー・コーチングラボ）
+  const clubLv = getFacilityLevel(team, 'clubhouse');
+  const pracLv = getFacilityLevel(team, 'practice');
+  const recLv  = getFacilityLevel(team, 'recovery');
+  const labLv  = getFacilityLevel(team, 'coachlab');
+
+  const adjAffinityMod = affinityMod < 0 ? affinityMod * (1 - clubLv * 0.14) : affinityMod;
+
+  // HC特性12種 × スターター選手性格10種の相性スコア（-8〜+10）
+  const hcObj = getHcTraitObj(team.coach && team.coach.trait);
+  let hcHits = 0;
+  starters.forEach(p => {
+    if (hcObj.good.includes(p.personality)) hcHits += 1.0;
+    else if (hcObj.bad.includes(p.personality)) hcHits -= 1.15 * (1 - clubLv * 0.10);
+  });
+  const hcAffinityMod = starters.length > 0 ? Math.max(-8, Math.min(10, Math.round((hcHits / starters.length) * 22))) : 0;
+  ensureTeamCoordinators(team);
+  const ocArch = getOcArchetypeObj(team.oc && team.oc.archetype);
+  const dcArch = getDcArchetypeObj(team.dc && team.dc.archetype);
+  const ocIqMul = 0.75 + (((team.oc && team.oc.iq) || 78) - 65) * 0.015;
+  const dcIqMul = 0.75 + (((team.dc && team.dc.iq) || 78) - 65) * 0.015;
+  const labMult = 1 + labLv * 0.18;
+  const rawHb = hcObj.bonus || {};
+  const hb = {};
+  Object.keys(rawHb).forEach(k => { hb[k] = rawHb[k] > 0 ? Math.round(rawHb[k] * labMult) : rawHb[k]; });
+  Object.keys(ocArch.bonus || {}).forEach(k => { hb[k] = (hb[k] || 0) + Math.round(ocArch.bonus[k] * ocIqMul); });
+  Object.keys(dcArch.bonus || {}).forEach(k => { hb[k] = (hb[k] || 0) + Math.round(dcArch.bonus[k] * dcIqMul); });
+
+  // スター性オーラ
+  const starAvg = avgOf(starters, p => (p.specials && p.specials.star) || 68);
+  const starAura = Math.max(0, (starAvg - 72) * 0.28);
+
+  const cl = (v) => Math.min(99, Math.max(40, Math.round(v)));
+  const tmwkAvg = avgOf(starters, p => (p.specials && p.specials.teamwork) || 70);
+  const poiseAvg = avgOf(starters, p => (p.specials && p.specials.poise) || 70);
+  const iqAvg = avgOf(starters, p => (p.stats && p.stats.iq) || 70);
+
+  const econR = getCityEconomyProfile(team);
+  const chemistry = cl(tmwkAvg * 0.72 + 15 + adjAffinityMod + hcAffinityMod * 0.75 + continuityBonus + clubLv * 2.2 + (hb.chemistry || 0) + (econR.chemBonus || 0));
+
+  const qb = getPosPlayer(team, 'QB');
+  const wrTe = byPos(['WR','TE']);
+  const rbFb = byPos(['RB','FB']);
+  const ol = byPos(['OL']);
+  const dl = byPos(['DL']);
+  const lb = byPos(['LB']);
+  const db = byPos(['CB','S','DB']);
+  const st = byPos(['K','P','LS']);
+
+  // 新規3項目：ロースター層の厚さ・ホーム活用力・アウェイ逆境耐性
+  const starterAvg = avgOf(starters, p => p.ovr);
+  const backupTop = [...backups].sort((a, b) => b.ovr - a.ovr).slice(0, 16);
+  const backupAvg = avgOf(backupTop, p => p.ovr);
+  const gapPenalty = Math.max(0, (starterAvg - backupAvg) - 8) * 1.1;
+  const rosterDepth = cl(backupAvg * 0.85 + 18 - gapPenalty + recLv * 2 + (hb.rosterDepth || 0));
+
+  const stSpec = getStadiumSpec(team);
+  const homeMastery = cl((stSpec.htaBase || 75) * 0.52 + starAvg * 0.22 + tmwkAvg * 0.26 + continuityBonus * 0.45 + hcAffinityMod * 0.4 + (hb.homeMastery || 0) + (econR.htaBonus || 0) * 1.6);
+  const roadResilience = cl(poiseAvg * 0.48 + iqAvg * 0.30 + avgOf(starters, p => (p.specials && p.specials.clutch) || 70) * 0.22 + continuityBonus * 0.35 + (hb.roadResilience || 0));
+
+  const passOff = cl(qb.ovr * 0.45 + avgOf(wrTe, p => p.ovr) * 0.55 + continuityBonus * 0.50 + starAura + hcAffinityMod * 0.35 + (hb.passOff || 0));
+  const runOff  = cl(avgOf(rbFb, p => p.ovr) * 0.52 + avgOf(ol, p => p.ovr) * 0.48 + continuityBonus * 0.50 + starAura + hcAffinityMod * 0.35 + (hb.runOff || 0));
+  const passPro = cl(avgOf(ol, p => (p.stats.blk * 0.65 + p.stats.pwr * 0.35)) + continuityBonus * 0.60 + (hb.passPro || 0));
+  const passCov = cl(avgOf(db, p => p.ovr) * 0.72 + avgOf(lb, p => p.ovr) * 0.28 + continuityBonus * 0.50 + starAura + hcAffinityMod * 0.35 + (hb.passCov || 0));
+  const runDef  = cl(avgOf(dl, p => p.ovr) * 0.52 + avgOf(lb, p => p.ovr) * 0.48 + continuityBonus * 0.50 + starAura + (hb.runDef || 0));
+  const passRush = cl(avgOf(dl, p => (p.stats.pwr * 0.5 + p.stats.acc * 0.5)) * 0.68 + avgOf(lb, p => p.stats.acc) * 0.32 + continuityBonus * 0.40 + (hb.passRush || 0));
+  const specialTeams = cl(avgOf(st, p => p.ovr) + continuityBonus * 0.30 + (hb.specialTeams || 0));
+  const clutch = cl(avgOf(starters, p => (p.specials && p.specials.clutch) || 70) + starAura + labLv * 1.5 + (hb.clutch || 0) + (econR.agiBonus || 0));
+  const discipline = cl(iqAvg * 0.50 + poiseAvg * 0.50 + continuityBonus * 0.40 + hcAffinityMod * 0.4 + labLv * 1.5 + (hb.discipline || 0) + Math.round((econR.chemBonus || 0) * 0.7));
+
+  const hcW = (team.coach && team.coach.weatherRes) || { rain:70, snow:70, wind:70, heat:70, cold:70 };
+  const weatherProfile = {};
+  let wSum = 0;
+  WEATHER_RES_DEFS.forEach(wd => {
+    const pAvg = avgOf(starters, p => (p.weatherRes && p.weatherRes[wd.key]) || 68);
+    const val = cl(pAvg * 0.68 + (hcW[wd.key] || 70) * 0.32 + pracLv * 3);
+    weatherProfile[wd.key] = val;
+    wSum += val;
+  });
+  const weatherRes = cl(wSum / WEATHER_RES_DEFS.length);
+  weatherProfile.overall = weatherRes;
+
+  return {
+    passOff, runOff, passPro, passCov, runDef, passRush, specialTeams, clutch, discipline, chemistry,
+    rosterDepth, homeMastery, roadResilience, weatherRes, weatherProfile,
+    starAura: Number(starAura.toFixed(1)),
+    affinityMod: Math.round(adjAffinityMod),
+    hcAffinityMod,
+    continuityBonus: Number(continuityBonus.toFixed(1))
+  };
+}
+
+// 年齢＆8種成長曲線に基づくオフシーズン成長・衰えエンジン
+function applyOffseasonGrowthAllTeams() {
+  const physKeys = ['spd','acc','agi','pwr'];
+  const skillKeys = ['thp','tha','cth','blk','tak'];
+
+  appState.teams.forEach((team, tIdx) => {
+    ensureTeamColorsAndFinance(team, tIdx);
+    if (!team.cohesion) team.cohesion = { gamesTogether: 0, seasonsTogether: 0 };
+    team.cohesion.seasonsTogether = (team.cohesion.seasonsTogether || 0) + 1;
+
+    const offSurplus = getTeamSurplus(team);
+    const offBonus = Number((offSurplus * 0.25).toFixed(1));
+    if (offBonus > 0) {
+      team.finance.funds = Number((team.finance.funds + offBonus).toFixed(1));
+      team.finance.totalSaved = Number(((team.finance.totalSaved || 0) + offBonus).toFixed(1));
+      team.finance.lastSurplusAdded = offBonus;
+    }
+
+    const gymLv   = getFacilityLevel(team, 'gym');
+    const pracLv  = getFacilityLevel(team, 'practice');
+    const scoutLv = getFacilityLevel(team, 'scouting');
+
+    const usedNums = new Set(team.roster.map(p => p.num));
+    team.roster.forEach((p, pIdx) => {
+      p.injuredWeeks = 0; p.injuryStatus = 'healthy';
+      p.age += 1;
+
+      // 37歳以上は引退→若手ルーキーへ世代交代
+      if (p.age >= 37) {
+        const seed = (appState.seasonData ? appState.seasonData.year : 2026) * 97 + tIdx * 31 + pIdx * 13;
+        const baseTier = Math.min(86, Math.round(66 + scoutLv * 1.5 + Math.floor(seededRand(seed) * 15)));
+        const origN = pickPlayerOrigin(seed + 4);
+        p.country = origN.country; p.flag = origN.flag; p.region = origN.region;
+        p.hometown = generateRegionalHometown(origN.country, seed + 6);
+        p.age = 21 + Math.floor(seededRand(seed + 3) * 2);
+        p.name = generateRegionalName(origN.country, origN.region, seed + 5).full;
+        p.appearance = generateRegionalAppearance(origN.region, origN.country, p.pos, seed + 8);
+        p.stats = applyRegionTendencyBalanced(generateStatsForPos(p.pos, baseTier, seed), p.pos, origN.region);
+        p.specials = generateSpecialsForTier(baseTier, seed + 11);
+        p.ovr = calcOvr(p.pos, p.stats);
+        p.grade = calcGrade(p.ovr, p.specials);
+        p.draft = generateDraftString(p.ovr, seed);
+        p.growthCurve = GROWTH_CURVES[Math.floor(seededRand(seed + 17) * GROWTH_CURVES.length)].id;
+        p.personality = PERSONALITIES[Math.floor(seededRand(seed + 19) * PERSONALITIES.length)].id;
+        return;
+      }
+
+      // 8種類の成長曲線による能力変動デルタ
+      const c = p.growthCurve || 'standard';
+      const age = p.age;
+      let dPhys = 0, dSkill = 0, dIq = 1, dSpec = 0;
+
+      if (c === 'early') {
+        if (age <= 24) { dPhys = 2; dSkill = 3; dSpec = 2; }
+        else if (age <= 26) { dPhys = 0; dSkill = 1; dSpec = 1; }
+        else if (age <= 30) { dPhys = -2; dSkill = -1; }
+        else { dPhys = -3; dSkill = -2; dSpec = -1; }
+      } else if (c === 'late') {
+        if (age <= 25) { dPhys = 1; dSkill = 1; }
+        else if (age <= 30) { dPhys = 1; dSkill = 3; dSpec = 2; dIq = 2; }
+        else if (age <= 32) { dPhys = 0; dSkill = 1; dSpec = 1; }
+        else { dPhys = -2; dSkill = -1; }
+      } else if (c === 'prodigy') {
+        if (age <= 23) { dPhys = 2; dSkill = 2; dSpec = 2; }
+        else if (age <= 27) { dPhys = 0; dSkill = 0; }
+        else { dPhys = -2; dSkill = -1; dSpec = -1; }
+      } else if (c === 'ironman') {
+        if (age <= 26) { dPhys = 1; dSkill = 2; dSpec = 1; }
+        else if (age <= 33) { dPhys = 0; dSkill = 0; dSpec = 1; }
+        else { dPhys = -1; dSkill = -1; }
+      } else if (c === 'second_wind') {
+        if (age <= 25) { dPhys = 0; dSkill = 1; }
+        else if (age <= 29) { dPhys = 2; dSkill = 4; dSpec = 3; }
+        else if (age <= 31) { dPhys = 0; dSkill = 0; }
+        else { dPhys = -2; dSkill = -2; }
+      } else if (c === 'flash') {
+        if (age <= 24) { dPhys = 3; dSkill = 4; dSpec = 3; }
+        else if (age <= 26) { dPhys = 0; dSkill = 1; }
+        else { dPhys = -3; dSkill = -3; dSpec = -2; }
+      } else if (c === 'sage') {
+        if (age <= 25) { dPhys = 1; dSkill = 1; dIq = 2; dSpec = 1; }
+        else if (age <= 34) { dPhys = -1; dSkill = 1; dIq = 3; dSpec = 2; }
+        else { dPhys = -2; dSkill = 0; dIq = 2; dSpec = 1; }
+      } else { // standard
+        if (age <= 25) { dPhys = 1; dSkill = 2; dSpec = 1; }
+        else if (age <= 29) { dPhys = 0; dSkill = 1; dSpec = 1; }
+        else if (age <= 32) { dPhys = -2; dSkill = -1; }
+        else { dPhys = -3; dSkill = -2; dSpec = -1; }
+      }
+
+      const gymBoost = (gymLv > 0 && dPhys >= 0 && Math.random() < gymLv * 0.15) ? 1 : 0;
+      const pracBoost = (pracLv > 0 && dSkill >= 0 && Math.random() < pracLv * 0.15) ? 1 : 0;
+      const cl = (v) => Math.min(99, Math.max(40, Math.round(v)));
+      physKeys.forEach(k => p.stats[k] = cl(p.stats[k] + dPhys + gymBoost));
+      skillKeys.forEach(k => p.stats[k] = cl(p.stats[k] + dSkill + pracBoost));
+      p.stats.iq = cl(p.stats.iq + dIq);
+      if (p.specials) {
+        p.specials.star = cl(p.specials.star + dSpec);
+        p.specials.clutch = cl(p.specials.clutch + (c === 'sage' ? 2 : dSpec));
+        p.specials.teamwork = cl(p.specials.teamwork + (c === 'sage' ? 2 : Math.max(0, dSpec)));
+        p.specials.poise = cl(p.specials.poise + (age >= 26 ? 1 : dSpec));
+        p.specials.durability = cl(p.specials.durability + (c === 'ironman' ? 0 : (age >= 31 ? -2 : 0)));
+      }
+      p.ovr = calcOvr(p.pos, p.stats);
+      p.grade = calcGrade(p.ovr, p.specials);
+      p.salary = calcPlayerSalary(p);
+    });
+  });
+}
+
+// =========================================================================
+// 5. 気候＆試合状態（デフォルト 0.5x スローモーション）
+// =========================================================================
+let weather = { type:'clear', label:'☀️ 快晴', wind:2, passMod:1.0, fgMod:1.0, fumbleRate:0.01, htaEnv:0, roofClosed:false };
+let matchHTA = { homeBonus: 0, awayPenalty: 0, netAdv: 0, label: 'HTA 均衡' };
+
+// 10種類の天候＋固定/開閉型ドーム対応
+const WEATHER_CATALOG = {
+  dome:       { type:'dome',       label:'🏟️ ドーム屋内',     wind:0,  passMod:1.04, fgMod:1.05, fumbleRate:0.008, htaEnv:5 },
+  clear:      { type:'clear',      label:'☀️ 快晴',           wind:2,  passMod:1.00, fgMod:1.00, fumbleRate:0.010, htaEnv:1 },
+  cloudy:     { type:'cloudy',     label:'⛅ 曇り',           wind:5,  passMod:0.99, fgMod:0.98, fumbleRate:0.012, htaEnv:2 },
+  light_rain: { type:'light_rain', label:'🌦️ 小雨',           wind:6,  passMod:0.92, fgMod:0.93, fumbleRate:0.025, htaEnv:5 },
+  heavy_rain: { type:'heavy_rain', label:'🌧️ 豪雨・スコール', wind:9,  passMod:0.83, fgMod:0.85, fumbleRate:0.048, htaEnv:8 },
+  wind:       { type:'wind',       label:'💨 強風',           wind:16, passMod:0.82, fgMod:0.72, fumbleRate:0.018, htaEnv:7 },
+  storm:      { type:'storm',      label:'⛈️ 暴風雨',         wind:19, passMod:0.76, fgMod:0.68, fumbleRate:0.055, htaEnv:10 },
+  light_snow: { type:'light_snow', label:'🌨️ 小雪',           wind:6,  passMod:0.90, fgMod:0.88, fumbleRate:0.028, htaEnv:6 },
+  blizzard:   { type:'blizzard',   label:'❄️ 吹雪・積雪',     wind:14, passMod:0.78, fgMod:0.74, fumbleRate:0.050, htaEnv:11 },
+  heat:       { type:'heat',       label:'🔥 酷暑・猛暑',     wind:3,  passMod:0.96, fgMod:1.02, fumbleRate:0.022, htaEnv:8 },
+  freeze:     { type:'freeze',     label:'🥶 極寒・氷点下',   wind:10, passMod:0.86, fgMod:0.80, fumbleRate:0.036, htaEnv:10 }
+};
+
+function calcCityTempC(team, wType, season = 'winter', isNight = false) {
+  const baseByClimate = {
+    cold:     season === 'winter' ? 1  : 11,
+    warm:     season === 'winter' ? 23 : 30,
+    windy:    season === 'winter' ? 5  : 15,
+    rainy:    season === 'winter' ? 8  : 16,
+    highland: season === 'winter' ? 3  : 14,
+    dome:     22,
+    mild:     season === 'winter' ? 12 : 20
+  };
+  let t = baseByClimate[team.climate || 'mild'] ?? 16;
+  if (team.region === 'AF') t += 5;
+  else if (team.region === 'SA' && team.id !== 'BOG') t += 4;
+  else if (team.region === 'EU') t -= 2;
+  if (wType === 'blizzard' || wType === 'freeze') t = Math.min(t, -2);
+  else if (wType === 'light_snow') t = Math.min(t, 1);
+  else if (wType === 'heat') t = Math.max(t, 33);
+  else if (wType === 'dome') t = 22;
+  if (isNight && wType !== 'dome') t -= 5;
+  return Math.round(t + (Math.random() - 0.5) * 4);
+}
+
+function rollWeatherForStadium(team, season = 'winter', isNight = false) {
+  const spec = getStadiumSpec(team);
+  if (spec.roof === 'dome') {
+    return { ...WEATHER_CATALOG.dome, roofClosed: true, wind: 0, windDirDeg: 0, windDirLabel: '無風', tempC: 22 };
+  }
+
+  const r = Math.random();
+  let key = 'clear';
+  if (team.climate === 'cold') {
+    if (season === 'winter') {
+      key = r < 0.28 ? 'blizzard' : (r < 0.50 ? 'light_snow' : (r < 0.72 ? 'freeze' : (r < 0.86 ? 'wind' : 'cloudy')));
+    } else {
+      key = r < 0.16 ? 'light_snow' : (r < 0.36 ? 'freeze' : (r < 0.58 ? 'wind' : (r < 0.78 ? 'cloudy' : 'clear')));
+    }
+  } else if (team.climate === 'rainy') {
+    key = r < 0.24 ? 'heavy_rain' : (r < 0.46 ? 'light_rain' : (r < 0.62 ? 'storm' : (r < 0.82 ? 'cloudy' : 'clear')));
+  } else if (team.climate === 'windy') {
+    key = r < 0.34 ? 'wind' : (r < 0.54 ? 'storm' : (r < 0.72 ? 'light_rain' : (r < 0.86 ? 'cloudy' : 'clear')));
+  } else if (team.climate === 'highland') {
+    if (season === 'winter') {
+      key = r < 0.30 ? 'blizzard' : (r < 0.52 ? 'freeze' : (r < 0.72 ? 'light_snow' : 'clear'));
+    } else {
+      key = r < 0.20 ? 'wind' : (r < 0.45 ? 'cloudy' : 'clear');
+    }
+  } else if (team.climate === 'warm') {
+    if (season === 'autumn') {
+      key = r < 0.34 ? 'heat' : (r < 0.54 ? 'heavy_rain' : (r < 0.70 ? 'storm' : (r < 0.85 ? 'cloudy' : 'clear')));
+    } else {
+      key = r < 0.22 ? 'heavy_rain' : (r < 0.38 ? 'light_rain' : (r < 0.55 ? 'heat' : (r < 0.75 ? 'cloudy' : 'clear')));
+    }
+  } else {
+    key = r < 0.15 ? 'light_rain' : (r < 0.26 ? 'heavy_rain' : (r < 0.38 ? 'wind' : (r < 0.62 ? 'cloudy' : 'clear')));
+  }
+
+  // 開閉型ドームは雨・雪・暴風雨・極寒・酷暑のときに屋根を自動閉鎖
+  const badForRoof = ['light_rain','heavy_rain','storm','light_snow','blizzard','freeze','heat'].includes(key);
+  if (spec.roof === 'retractable' && badForRoof) {
+    return { ...WEATHER_CATALOG.dome, label:'🏟️ 開閉ドーム(閉鎖)', roofClosed: true, htaEnv: 6, wind: 0, windDirDeg: 0, windDirLabel: '無風', tempC: 22 };
+  }
+  const base = { ...(WEATHER_CATALOG[key] || WEATHER_CATALOG.clear), roofClosed: false };
+  const dirObj = WIND_DIRS[Math.floor(Math.random() * WIND_DIRS.length)];
+  const jitter = Math.round((Math.random() - 0.5) * 4);
+  base.wind = Math.max(1, base.wind + jitter);
+  base.windDirDeg = dirObj.deg;
+  base.windDirLabel = dirObj.label;
+  if (spec.roof === 'retractable') base.label = `🏟️開閉(開放) ${base.label}`;
+  if (team.climate === 'highland') base.fgMod = Number((base.fgMod * 1.10).toFixed(2));
+  base.tempC = calcCityTempC(team, base.type, season, isNight);
+  return base;
+}
+
+// 変動制ホームタウンアドバンテージ(HTA)算出（天候・芝・ドーム音・高地 × ホーム活用力 vs アウェイ耐性）
+function calcMatchHTA(homeTeam, awayTeam, wth) {
+  const hSpec = getStadiumSpec(homeTeam);
+  const aSpec = getStadiumSpec(awayTeam);
+  const hR = calcTeamRatings(homeTeam);
+  const aR = calcTeamRatings(awayTeam);
+
+  let envIntensity = (wth.htaEnv || 2);
+  if (hSpec.turf !== aSpec.turf) envIntensity += 3; // 芝の種類が違うとアウェイ不利
+  if (hSpec.turf === 'worn') envIntensity += 2;
+  if (hSpec.roof === 'dome' || wth.roofClosed) envIntensity += 3; // ドーム反響音
+  if (homeTeam.climate === 'highland') envIntensity += 4; // 高地酸素薄
+
+  const rawHomeBoost = ((hR.homeMastery - 68) * 0.0022) * (1 + envIntensity * 0.05);
+  const rawAwayPen   = Math.max(0, ((85 - aR.roadResilience) * 0.0020) * (1 + envIntensity * 0.06));
+  const netAdv = Math.max(-0.04, Math.min(0.14, rawHomeBoost + rawAwayPen * 0.6));
+  const pct = Math.round(netAdv * 100);
+  const label = pct >= 8 ? `🏟️ 強HTA +${pct}%` : (pct >= 4 ? `🏟️ HTA +${pct}%` : `⚖️ HTA +${pct}%`);
+  return { homeBonus: rawHomeBoost, awayPenalty: rawAwayPen, netAdv, envIntensity, pct, label };
+}
+
+function getEffectiveWeatherForTeam(team, baseW) {
+  const r = calcTeamRatings(team);
+  const wp = r.weatherProfile || { rain:70, snow:70, wind:70, heat:70, cold:70, overall:70 };
+  const t = baseW.type;
+  let resVal = wp.overall || 70;
+  if (t === 'light_rain' || t === 'heavy_rain') resVal = wp.rain;
+  else if (t === 'storm') resVal = Math.round((wp.rain + wp.wind) * 0.5);
+  else if (t === 'light_snow') resVal = wp.snow;
+  else if (t === 'blizzard') resVal = Math.round((wp.snow + wp.cold) * 0.5);
+  else if (t === 'wind') resVal = wp.wind;
+  else if (t === 'heat') resVal = wp.heat;
+  else if (t === 'freeze') resVal = wp.cold;
+
+  const isBad = !['clear','cloudy','dome'].includes(t);
+  const mitigate = isBad ? Math.max(0, Math.min(0.65, (resVal - 50) / 70)) : 0;
+  const buff = (isBad && resVal >= 86) ? (resVal - 84) * 0.0025 : 0;
+
+  // 相対風（追い風・向かい風・横風）と強風耐性(weatherRes.wind)の連動計算
+  const rw = getRelativeWind(baseW, (typeof match !== 'undefined' && typeof match.attackDir === 'number') ? match.attackDir : 0);
+  const windMit = Math.max(0, Math.min(0.60, ((wp.wind || 70) - 50) / 75));
+  const tailFactor = rw.along > 0 ? (rw.along * 0.0085) : 0; // 追い風は飛距離・成功率UP
+  const headPen    = rw.along < 0 ? (Math.abs(rw.along) * 0.0105 * (1 - windMit)) : 0; // 向かい風は低下
+  const crossPen   = Math.abs(rw.cross) * 0.0075 * (1 - windMit); // 横風は精度低下
+  const crossDrift = rw.cross * 0.14 * (1 - windMit * 0.65); // パス着弾点＆弾道の横流れ(ヤード)
+
+  let passMod = baseW.passMod < 1 ? (1 - (1 - baseW.passMod) * (1 - mitigate)) + buff : baseW.passMod;
+  let fgMod   = baseW.fgMod < 1 ? (1 - (1 - baseW.fgMod) * (1 - mitigate)) + buff : baseW.fgMod;
+  passMod = Math.max(0.62, Math.min(1.14, passMod + tailFactor * 0.7 - headPen - crossPen * 0.85));
+  fgMod   = Math.max(0.58, Math.min(1.18, fgMod + tailFactor * 1.15 - headPen * 1.25 - crossPen * 1.0));
+
+  const fumbleRate = baseW.fumbleRate > 0.01 ? Math.max(0.008, 0.01 + (baseW.fumbleRate - 0.01) * (1 - mitigate)) : baseW.fumbleRate;
+  const speedMod = (t === 'heat' || t === 'freeze' || t === 'blizzard' || t === 'heavy_rain')
+    ? (1 - 0.045 * (1 - mitigate) + buff)
+    : (1 + buff * 0.5);
+  return { passMod, fgMod, fumbleRate, speedMod, resVal, rw, crossDrift, tailFactor, headPen };
+}
+
+const SPEED_STEPS = [0.4, 1.0, 1.5];
+let speedIdx = 0; // 初期値 0.4x スローモーション
+
+let match = {
+  quarter: 1, clockSec: QUARTER_SEC, userScore: 0, oppScore: 0,
+  possession: 'user', down: 1, toGo: 10, losYard: 25, playStartLosYard: 25,
+  attackDir: 0, // 0=前半(北向き攻撃), 180=後半(南向き攻撃)
+  userTimeouts: 3, oppTimeouts: 3, clockStopped: false,
+  twoMinWarnDone: { 2: false, 4: false },
+  penalties: { user: 0, opp: 0, userYds: 0, oppYds: 0 },
+  activeFlag: null,
+  halfSwitchPending: false,
+  gameOver: false, autoMode: false,
+  offFormFilter: 'I-Form', offGroupFilter: 'run',
+  defFormFilter: '4-3', defConceptFilter: 'man',
+  selectedOffPlayId: DEFAULT_OFFENSE_PLAYS[0].id,
+  selectedDefPlayId: DEFENSE_PLAYBOOK[0].id,
+  seasonContext: null,
+  attendance: null,
+  playByPlayLog: []
+};
+let halftimeAnimState = null;
+let autoTimer = null;
+
+
+function createEmptyGameStats() {
+  return {
+    user: { plays:0, totalYds:0, passYds:0, passComp:0, passAtt:0, passTD:0, rushYds:0, rushAtt:0, rushTD:0, retAtt:0, retYds:0, retTD:0, firstDowns:0, thirdAtt:0, thirdConv:0, sacks:0, tov:0, topSec:0, players:{} },
+    opp:  { plays:0, totalYds:0, passYds:0, passComp:0, passAtt:0, passTD:0, rushYds:0, rushAtt:0, rushTD:0, retAtt:0, retYds:0, retTD:0, firstDowns:0, thirdAtt:0, thirdConv:0, sacks:0, tov:0, topSec:0, players:{} }
+  };
+}
+
+function ensureLivePlayerEntry(sideObj, p) {
+  if (!p) return null;
+  const key = p.id || `${p.pos}_${p.num}_${p.name}`;
+  if (!sideObj.players[key]) {
+    sideObj.players[key] = { name: p.name, pos: p.pos, num: p.num, passYds:0, passTD:0, rushYds:0, rushTD:0, recYds:0, recTD:0, retAtt:0, retYds:0, retTD:0, sacks:0, ints:0 };
+  }
+  return sideObj.players[key];
+}
+
+function recordReturnStat(side, team, player, yards, isTD = false) {
+  if (!player) return;
+  const yds = Math.max(0, Math.round(Number(yards || 0)));
+  if (!match.gameStats) match.gameStats = createEmptyGameStats();
+  const sObj = match.gameStats[side];
+  if (sObj) {
+    sObj.retAtt = (sObj.retAtt || 0) + 1;
+    sObj.retYds = (sObj.retYds || 0) + yds;
+    if (isTD) sObj.retTD = (sObj.retTD || 0) + 1;
+    const pE = ensureLivePlayerEntry(sObj, player);
+    if (pE) {
+      pE.retAtt = (pE.retAtt || 0) + 1;
+      pE.retYds = (pE.retYds || 0) + yds;
+      if (isTD) pE.retTD = (pE.retTD || 0) + 1;
+    }
+  }
+  const sd = appState.seasonData;
+  if (match.seasonContext && sd && sd.phase !== 'setup' && typeof ensurePlayerStatEntry === 'function' && team) {
+    const pS = ensurePlayerStatEntry(sd, team.id, player);
+    pS.retAtt = (pS.retAtt || 0) + 1;
+    pS.retYds = (pS.retYds || 0) + yds;
+    if (isTD) pS.retTD = (pS.retTD || 0) + 1;
+    if (typeof addCareerDelta === 'function') {
+      addCareerDelta(player, 'retAtt', 1);
+      addCareerDelta(player, 'retYds', yds);
+      if (isTD) addCareerDelta(player, 'retTD', 1);
+    }
+  }
+  updateLiveStatsUI();
+}
+
+function updateLiveGameStatsFromPlay(res, clkStep) {
+  if (!match.gameStats) match.gameStats = createEmptyGameStats();
+  const offSide = match.possession;
+  const defSide = offSide === 'user' ? 'opp' : 'user';
+  const oS = match.gameStats[offSide];
+  const dS = match.gameStats[defSide];
+  const yds = Math.round(Number(res.yards || 0));
+  const offTeam = getActiveOffTeam();
+  const defTeam = getActiveDefTeam();
+
+  oS.plays = (oS.plays || 0) + 1;
+  oS.topSec += Math.max(0, Math.round(Number(clkStep || 0)));
+
+  const isThirdDown = (match.down === 3);
+  const converted = (res.type === 'td' || (res.type !== 'interception' && res.type !== 'fumble' && yds >= match.toGo));
+  if (isThirdDown) {
+    oS.thirdAtt = (oS.thirdAtt || 0) + 1;
+    if (converted) oS.thirdConv = (oS.thirdConv || 0) + 1;
+  }
+
+  const qb = getPosPlayer(offTeam, 'QB');
+  const rb = getPosPlayer(offTeam, 'RB');
+  const recId = (activeOffPlay && activeOffPlay.primary) || 'WR1';
+  const rec = recId === 'WR2' ? getPosPlayer(offTeam, 'WR', 1)
+            : (recId === 'WR3' ? getPosPlayer(offTeam, 'WR', 2)
+            : (recId === 'TE' ? getPosPlayer(offTeam, 'TE', 0) : getPosPlayer(offTeam, 'WR', 0)));
+  const dl = getPosPlayer(defTeam, 'DL');
+  const db = getPosPlayer(defTeam, 'DB');
+
+  const isPass = activeOffPlay && activeOffPlay.type === 'pass';
+  if (isPass) {
+    if (res.isSack) {
+      oS.totalYds = Math.round(oS.totalYds + yds);
+      dS.sacks++;
+      const dlE = ensureLivePlayerEntry(dS, dl);
+      if (dlE) dlE.sacks++;
+    } else if (res.type === 'interception') {
+      oS.passAtt++;
+      oS.tov++;
+      const dbE = ensureLivePlayerEntry(dS, db);
+      if (dbE) dbE.ints++;
+    } else if (res.type === 'incomplete') {
+      oS.passAtt++;
+    } else {
+      oS.passAtt++;
+      oS.passComp++;
+      oS.passYds = Math.round(oS.passYds + yds);
+      oS.totalYds = Math.round(oS.totalYds + yds);
+      if (res.type === 'td') oS.passTD++;
+      if (res.type === 'fumble') oS.tov++;
+      const qbE = ensureLivePlayerEntry(oS, qb);
+      if (qbE) { qbE.passYds = Math.round(qbE.passYds + yds); if (res.type === 'td') qbE.passTD++; }
+      const recE = ensureLivePlayerEntry(oS, rec);
+      if (recE) { recE.recYds = Math.round(recE.recYds + yds); if (res.type === 'td') recE.recTD++; }
+    }
+  } else {
+    oS.rushAtt++;
+    oS.rushYds = Math.round(oS.rushYds + yds);
+    oS.totalYds = Math.round(oS.totalYds + yds);
+    if (res.type === 'td') oS.rushTD++;
+    if (res.type === 'fumble') oS.tov++;
+    const rbE = ensureLivePlayerEntry(oS, rb);
+    if (rbE) { rbE.rushYds = Math.round(rbE.rushYds + yds); if (res.type === 'td') rbE.rushTD++; }
+  }
+
+  if (converted) {
+    oS.firstDowns++;
+  }
+  updateLiveStatsUI();
+}
+
+function formatThirdDownStr(s) {
+  const att = s.thirdAtt || 0, conv = s.thirdConv || 0;
+  const pct = att > 0 ? Math.round((conv / att) * 100) : 0;
+  return `${conv}/${att} (${pct}%)`;
+}
+
+function updateLiveStatsUI() {
+  const sumEl = document.getElementById('live-stats-summary');
+  const drwEl = document.getElementById('live-stats-drawer');
+  if (!sumEl || !drwEl) return;
+  if (!match.gameStats) match.gameStats = createEmptyGameStats();
+  const uTeam = getTeam(appState.userTeamId), oTeam = getTeam(appState.oppTeamId);
+  const u = match.gameStats.user, o = match.gameStats.opp;
+  const uTot = Math.round(u.totalYds || 0), uPas = Math.round(u.passYds || 0), uRsh = Math.round(u.rushYds || 0);
+  const oTot = Math.round(o.totalYds || 0), oPas = Math.round(o.passYds || 0), oRsh = Math.round(o.rushYds || 0);
+  sumEl.textContent = `📊 ${uTeam.abbr} ${uTot}YD (パス${uPas}/ラン${uRsh}) | ${oTeam.abbr} ${oTot}YD (パス${oPas}/ラン${oRsh})`;
+
+  const fmtTop = (sec) => `${Math.floor(sec/60)}:${String(Math.floor(sec%60)).padStart(2,'0')}`;
+  const topPerformers = (sideObj) => {
+    const list = Object.values(sideObj.players || {});
+    if (list.length === 0) return '<span class="small-hint">記録なし</span>';
+    return list
+      .sort((a, b) => (b.passYds + b.rushYds + b.recYds + (b.retYds||0)*0.9 + (b.retTD||0)*40 + b.sacks*25 + b.ints*30) - (a.passYds + a.rushYds + a.recYds + (a.retYds||0)*0.9 + (a.retTD||0)*40 + a.sacks*25 + a.ints*30))
+      .slice(0, 3)
+      .map(p => {
+        const parts = [];
+        const pY = Math.round(p.passYds || 0), rY = Math.round(p.rushYds || 0), cY = Math.round(p.recYds || 0);
+        if (pY) parts.push(`パス${pY}YD${p.passTD?`(${p.passTD}TD)`:''}`);
+        if (rY) parts.push(`ラン${rY}YD${p.rushTD?`(${p.rushTD}TD)`:''}`);
+        if (cY) parts.push(`捕球${cY}YD${p.recTD?`(${p.recTD}TD)`:''}`);
+        if (p.retYds) parts.push(`RET${Math.round(p.retYds)}YD${p.retTD?`(${p.retTD}TD)`:''}`);
+        if (p.sacks) parts.push(`${p.sacks}サック`);
+        if (p.ints)  parts.push(`${p.ints}INT`);
+        return `<div>#${p.num} ${p.name}(${p.pos}): <b style="color:#fde047;">${parts.join(' / ') || '出場'}</b></div>`;
+      }).join('');
+  };
+
+  drwEl.innerHTML = `
+    <table class="lstat-table">
+      <thead>
+        <tr><th>${uTeam.abbr} (YOU)</th><th>チームスタッツ</th><th>${oTeam.abbr} (CPU)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><b>${uTot} YD</b></td><td>総獲得ヤード</td><td><b>${oTot} YD</b></td></tr>
+        <tr><td>${u.plays || 0} 回</td><td>総攻撃プレー数</td><td>${o.plays || 0} 回</td></tr>
+        <tr><td>${uPas} YD (${u.passComp}/${u.passAtt})</td><td>パス獲得 / 成功</td><td>${oPas} YD (${o.passComp}/${o.passAtt})</td></tr>
+        <tr><td>${uRsh} YD (${u.rushAtt}回)</td><td>ラン獲得 / 回数</td><td>${oRsh} YD (${o.rushAtt}回)</td></tr>
+        <tr><td>${Math.round(u.retYds||0)} YD (${u.retAtt||0}回${u.retTD?`/${u.retTD}TD`:''})</td><td>リターン獲得 / 回数</td><td>${Math.round(o.retYds||0)} YD (${o.retAtt||0}回${o.retTD?`/${o.retTD}TD`:''})</td></tr>
+        <tr><td>${u.firstDowns}</td><td>1stダウン獲得</td><td>${o.firstDowns}</td></tr>
+        <tr><td>${formatThirdDownStr(u)}</td><td>3rdダウン成功率</td><td>${formatThirdDownStr(o)}</td></tr>
+        <tr><td>${u.sacks} / ${u.tov}</td><td>サック / ターンオーバー</td><td>${o.sacks} / ${o.tov}</td></tr>
+        <tr><td>${fmtTop(u.topSec)}</td><td>ボール支配時間</td><td>${fmtTop(o.topSec)}</td></tr>
+      </tbody>
+    </table>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:6px;font-size:0.77rem;">
+      <div style="background:#0f172a;padding:5px;border-radius:6px;"><div style="color:var(--cyan);font-weight:900;margin-bottom:2px;">⭐ ${uTeam.abbr} 個人成績</div>${topPerformers(u)}</div>
+      <div style="background:#0f172a;padding:5px;border-radius:6px;"><div style="color:#fca5a5;font-weight:900;margin-bottom:2px;">⭐ ${oTeam.abbr} 個人成績</div>${topPerformers(o)}</div>
+    </div>
+  `;
+}
+
+document.getElementById('live-stats-strip').onclick = () => {
+  const drw = document.getElementById('live-stats-drawer');
+  const lbl = document.getElementById('live-stats-toggle-lbl');
+  if (!drw) return;
+  const isOpen = drw.classList.toggle('open');
+  if (lbl) lbl.textContent = isOpen ? '▲ 閉じる' : '▼ 詳細';
+  updateLiveStatsUI();
+};
+
+function resetMatch(rerollWeather = true, seasonCtx = null, withOpening = false) {
+  if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+  match.seasonContext = seasonCtx;
+  const homeTeam = (seasonCtx && !seasonCtx.userIsHome) ? getTeam(appState.oppTeamId) : getTeam(appState.userTeamId);
+  const awayTeam = (homeTeam.id === appState.userTeamId) ? getTeam(appState.oppTeamId) : getTeam(appState.userTeamId);
+  match.isNightGame = !!(seasonCtx && seasonCtx.isNightGame);
+  if (rerollWeather) weather = rollWeatherForStadium(homeTeam, appState.season, match.isNightGame);
+  const uSMon = getTeamSeasonMomentum(getTeam(appState.userTeamId));
+  const oSMon = getTeamSeasonMomentum(getTeam(appState.oppTeamId));
+  match.momentum = {
+    user: Math.max(-2, Math.min(2, Math.round(uSMon * 0.6))),
+    opp:  Math.max(-2, Math.min(2, Math.round(oSMon * 0.6)))
+  };
+  matchHTA = calcMatchHTA(homeTeam, awayTeam, weather);
+  resolveMatchKitColors(homeTeam, awayTeam);
+  matchBurstState = {
+    [homeTeam.id]: rollMatchBursts(homeTeam),
+    [awayTeam.id]: rollMatchBursts(awayTeam)
+  };
+  match.quarter = 1; match.clockSec = QUARTER_SEC; match.userScore = 0; match.oppScore = 0;
+  match.possession = 'user'; match.down = 1; match.toGo = 10; match.losYard = 25; match.playStartLosYard = 25;
+  match.attackDir = 0; match.userTimeouts = 3; match.oppTimeouts = 3; match.clockStopped = false;
+  match.twoMinWarnDone = { 2: false, 4: false };
+  match.penalties = { user: 0, opp: 0, userYds: 0, oppYds: 0 };
+  match.activeFlag = null;
+  match.gameStats = createEmptyGameStats();
+  match.attendance = calcMatchAttendance(homeTeam, awayTeam, weather, seasonCtx);
+  match.playByPlayLog = [];
+  matchFatigue = {};
+  match.halfSwitchPending = false; halftimeAnimState = null; match.gameOver = false;
+  updateLiveStatsUI();
+  updateScoreboardUI();
+  renderGameFiltersAndPlays();
+  setupFormation();
+  const uBursts = matchBurstState[appState.userTeamId] || [];
+  const burstMsg = uBursts.length > 0 ? ` | 🔥ジム覚醒: ${uBursts.map(b => '#'+b.num+'(+'+b.bonus+')').join(',')}` : '';
+  const kitMsg = matchKitState.autoAdjusted ? ` | 🎨${matchKitState.note}` : '';
+  const spotMsg = (seasonCtx && seasonCtx.spotPrize)
+    ? ` | 💰特別マッチ: ${seasonCtx.spotPrize.sponsorIcon}${seasonCtx.spotPrize.sponsorName} 勝者+$${seasonCtx.spotPrize.prizeAmt.toFixed(1)}M`
+    : '';
+  appState.gameMode = 'season';
+  appState.seasonScene = 'gameday';
+  updateModeStripUI();
+  const attTxt = match.attendance ? ` / 👥${match.attendance.count.toLocaleString()}人(${match.attendance.pct}%${match.attendance.sellout?'🔥満員':''})` : '';
+  setTicker('キックオフ！ 1st & 10 から試合開始', `${homeTeam.stadium}${attTxt} / ${weather.label}${spotMsg}${burstMsg}${kitMsg}`, '#38bdf8');
+  if (withOpening) openPreGameBroadcast(seasonCtx);
+}
+
+function formatYard(yd) { return yd === 50 ? '50YD' : (yd < 50 ? `自陣${yd}` : `敵陣${100 - yd}`); }
+function formatClock(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  return `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;
+}
+
+function updateScoreboardUI() {
+  const uTeam = getTeam(appState.userTeamId), oTeam = getTeam(appState.oppTeamId);
+  const uRender = getRenderTeamForMatch(uTeam), oRender = getRenderTeamForMatch(oTeam);
+  document.getElementById('sb-user-logo').innerHTML = createHelmetSVG(uRender, 26, 'right');
+  document.getElementById('sb-user-abbr').textContent = uTeam.abbr;
+  document.getElementById('sb-user-score').textContent = match.userScore;
+  document.getElementById('sb-opp-logo').innerHTML = createHelmetSVG(oRender, 26, 'left');
+  document.getElementById('sb-opp-abbr').textContent = oTeam.abbr;
+  document.getElementById('sb-opp-score').textContent = match.oppScore;
+
+  document.getElementById('sb-user-box').classList.toggle('has-ball', match.possession === 'user');
+  document.getElementById('sb-opp-box').classList.toggle('has-ball', match.possession === 'opp');
+
+  document.getElementById('sb-clock').textContent = match.gameOver ? 'FINAL' : `Q${match.quarter} ${formatClock(match.clockSec)}`;
+  const ord = ['','1st','2nd','3rd','4th'][match.down] || '1st';
+  const gTxt = (match.losYard + match.toGo >= 100) ? 'Goal' : match.toGo;
+  document.getElementById('sb-down').textContent = `${ord} & ${gTxt} • ${formatYard(match.losYard)} (${match.possession === 'user' ? '自軍' : 'CPU'})`;
+
+  const uSpec = getStadiumSpec(uTeam);
+  const turfLabel = { natural:'天然芝', artificial:'人工芝', hybrid:'ハイブリッド芝', worn:'荒れた芝' }[uSpec.turf] || '天然芝';
+  const roofLabel = { open:'屋外', dome:'ドーム', retractable:'開閉式' }[uSpec.roof] || '屋外';
+  const rw = getRelativeWind(weather, match.attackDir);
+  const dirTag = match.attackDir === 0 ? '前半(北攻)' : '後半(南攻)';
+  document.getElementById('sb-stadium').textContent = `🏟️ ${uTeam.stadium} (${roofLabel}/${turfLabel}) • ${dirTag}`;
+  const tempStr = typeof weather.tempC === 'number' ? ` ${weather.tempC}℃` : '';
+  document.getElementById('sb-weather').textContent = `${weather.label}${tempStr} / ${rw.speed > 0 ? rw.relLabel + rw.speed + 'm/s' : '無風'}`;
+  const attEl = document.getElementById('sb-attendance');
+  if (attEl && match.attendance) {
+    attEl.textContent = `👥 ${match.attendance.count.toLocaleString()}人${match.attendance.sellout ? '🔥' : `(${match.attendance.pct}%)`}`;
+  }
+  const cfTxt = document.getElementById('cf-score-txt');
+  if (cfTxt) {
+    const clkStr = match.gameOver ? 'FINAL' : `Q${match.quarter} ${formatClock(match.clockSec)}`;
+    cfTxt.textContent = `${uTeam.abbr} ${match.userScore} - ${match.oppScore} ${oTeam.abbr} | ${clkStr} | ${ord}&${gTxt} ${formatYard(match.losYard)}`;
+  }
+  const mU = document.getElementById('mom-user-ui');
+  const mO = document.getElementById('mom-opp-ui');
+  const mT = document.getElementById('mom-tod-badge');
+  if (mU && mO && mT) {
+    const mm = match.momentum || { user: 0, opp: 0 };
+    mU.innerHTML = renderMomentumGaugeHTML(mm.user, uTeam.abbr);
+    mO.innerHTML = renderMomentumGaugeHTML(mm.opp, oTeam.abbr);
+    mT.innerHTML = match.isNightGame
+      ? '<span class="night-badge">🌙 WORLD PRIMETIME</span>'
+      : '<span class="day-badge">☀️ DAY GAME</span>';
+  }
+
+  const wArrow = document.getElementById('wind-arrow');
+  const wTxt = document.getElementById('wind-hud-txt');
+  if (wArrow && wTxt) {
+    if (rw.speed <= 0) {
+      wArrow.textContent = '●'; wArrow.style.transform = 'rotate(0deg)';
+      wTxt.textContent = `無風 (${dirTag})`;
+    } else {
+      wArrow.textContent = '↑';
+      wArrow.style.transform = `rotate(${Math.round(rw.relDeg)}deg)`;
+      wTxt.textContent = `${rw.dirLabel} ${rw.speed}m/s (${rw.relLabel})`;
+    }
+  }
+
+  ['mute-btn', 'mode-mute-btn'].forEach(mid => {
+    const mBtn = document.getElementById(mid);
+    if (mBtn) {
+      mBtn.textContent = appState.soundMuted ? '🔇 音OFF' : '🔊 音ON';
+      mBtn.classList.toggle('muted', !!appState.soundMuted);
+    }
+  });
+
+  const isUserOff = match.possession === 'user' && !match.gameOver;
+  document.getElementById('punt-btn').disabled = !isUserOff || isSimulating || !!halftimeAnimState;
+  document.getElementById('fg-btn').disabled = !isUserOff || isSimulating || !!halftimeAnimState;
+  const t4b = document.getElementById('trick4-btn');
+  if (t4b) t4b.disabled = !isUserOff || isSimulating || !!halftimeAnimState;
+  const toBtn = document.getElementById('to-btn');
+  if (toBtn) {
+    toBtn.textContent = `⏱️TO(${match.userTimeouts})`;
+    toBtn.disabled = match.gameOver || isSimulating || !!halftimeAnimState || match.userTimeouts <= 0 || match.clockStopped;
+  }
+  document.getElementById('snap-btn').textContent = match.gameOver ? '🔄 再戦' : '🏈 SNAP!';
+  const cfSnap = document.getElementById('cf-snap-btn');
+  if (cfSnap) {
+    cfSnap.textContent = match.gameOver ? '🔄 再戦' : '🏈 SNAP';
+    cfSnap.disabled = isSimulating || !!halftimeAnimState;
+  }
+  const skipRestBtn = document.getElementById('skip-rest-btn');
+  if (skipRestBtn) {
+    skipRestBtn.disabled = match.gameOver || isSimulating || !!halftimeAnimState;
+  }
+}
+
